@@ -52,6 +52,85 @@ def send_resend_test_email():
     except Exception as exc:
         return False, f"Email test failed: {exc}"
 
+
+
+def send_customer_email(to_email, customer, recommendation):
+    """Send an approved personalized retention email through Resend."""
+
+    api_key = st.secrets.get("RESEND_API_KEY", "")
+    sender = st.secrets.get(
+        "EMAIL_FROM",
+        "CustomerIQ <onboarding@resend.dev>"
+    )
+
+    if not api_key:
+        return False, "RESEND_API_KEY is missing."
+
+    if not to_email or "@" not in to_email:
+        return False, "Please enter a valid customer email address."
+
+    customer_id = str(customer["CustomerID"])
+    action = str(recommendation["RecommendedAction"])
+    reason = str(recommendation["RecommendationReason"])
+    goal = str(recommendation["ExpectedGoal"])
+    offer = int(recommendation.get("OfferPercent", 0))
+
+    subject = f"A personalized offer for you | CustomerIQ"
+
+    offer_text = (
+        f"We would love to offer you {offer}% off your next purchase!"
+        if offer > 0
+        else "We would love to help you discover products you may enjoy."
+    )
+
+    message = f"""
+Hello,
+
+We appreciate your continued support!
+
+{offer_text}
+
+{reason}
+
+Our goal: {goal}
+
+We hope to see you again soon!
+
+Best regards,
+CustomerIQ Retention Team
+"""
+
+    payload = {
+        "from": sender,
+        "to": [to_email],
+        "subject": subject,
+        "text": message,
+    }
+
+    request = urllib.request.Request(
+        "https://api.resend.com/emails",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "CustomerIQ/1.0",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            result = json.loads(response.read().decode("utf-8"))
+            return True, result.get("id", "Accepted by Resend")
+
+    except urllib.error.HTTPError as exc:
+        details = exc.read().decode("utf-8", errors="replace")
+        return False, f"Resend error ({exc.code}): {details}"
+
+    except Exception as exc:
+        return False, f"Email failed: {exc}"
+
 st.set_page_config(page_title="CustomerIQ | Intelligent Retention", page_icon="🎯", layout="wide", initial_sidebar_state="expanded")
 
 st.markdown("""
@@ -247,28 +326,73 @@ with action_center:
     eligible_view = customers[(customers["AutomationEligible"]) & (customers["ChurnRisk"].isin(["HIGH", "MEDIUM"]))].sort_values("RecommendationScore", ascending=False).copy()
     if eligible_view.empty:
         st.success("No executable actions are currently waiting.")
+    
     for _, row in eligible_view.head(30).iterrows():
         aid = row["ActionID"]
         already = aid in st.session_state.executed_ids
+
         with st.container(border=True):
-            c1, c2, c3 = st.columns([1.2, 2.5, 1.4])
+            c1, c2, c3 = st.columns([1.2, 2.5, 1.8])
+
             with c1:
                 st.markdown(f"**Customer {row['CustomerID']}**")
                 st.caption(f"{row['Priority']} • {row['ChurnRisk']} risk")
+
             with c2:
                 st.markdown(f"**{row['RecommendedAction']}**")
                 st.caption(row["RecommendationReason"])
+                st.caption(f"Expected goal: {row['ExpectedGoal']}")
+
             with c3:
                 if already:
-                    st.success("✓ Executed")
-                elif st.button("⚡ Execute action", key=f"execute_{aid}"):
-                    st.session_state.action_log.append({
-                        "Timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "CustomerID": str(row["CustomerID"]), "Risk": row["ChurnRisk"], "Priority": row["Priority"],
-                        "Action": row["RecommendedAction"], "Channel": row["Channel"], "Status": "EXECUTED", "Mode": "Manual approval",
-                    })
-                    st.session_state.executed_ids.add(aid)
-                    st.rerun()
+                    st.success("✓ Action processed")
+                else:
+                    email = st.text_input(
+                        "Customer email",
+                        key=f"email_{aid}",
+                        placeholder="customer@example.com"
+                    )
+
+                    approved = st.checkbox(
+                        "I confirm this recipient is approved",
+                        key=f"approval_{aid}"
+                    )
+
+                    if st.button(
+                        "📧 Send retention email",
+                        key=f"execute_{aid}",
+                        disabled=not approved or not email.strip()
+                    ):
+                        success, result = send_customer_email(
+                            email.strip(),
+                            row,
+                            row
+                        )
+
+                        if success:
+                            st.session_state.action_log.append({
+                                "ActionID": aid,
+                                "Timestamp": datetime.now().strftime(
+                                    "%Y-%m-%d %H:%M:%S"
+                                ),
+                                "CustomerID": str(row["CustomerID"]),
+                                "Risk": row["ChurnRisk"],
+                                "Priority": row["Priority"],
+                                "Action": row["RecommendedAction"],
+                                "Channel": "Email",
+                                "Status": "ACCEPTED_BY_RESEND",
+                                "Mode": "Manual approval",
+                                "RecipientEmail": email.strip(),
+                                "ResendReference": result,
+                            })
+
+                            st.session_state.executed_ids.add(aid)
+                            st.success(f"Resend accepted! Reference: {result}")
+                            st.rerun()
+
+                        else:
+                            st.error(result)
+
                 st.caption(f"Channel: {row['Channel']}")
 
 with history:
@@ -279,9 +403,10 @@ with history:
 
         # Add missing columns so older records remain compatible.
         expected_columns = [
-            "ActionID", "Timestamp", "CustomerID", "Risk",
-            "Priority", "Action", "Channel", "Status", "Mode"
-        ]
+    "ActionID", "Timestamp", "CustomerID", "Risk",
+    "Priority", "Action", "Channel", "Status", "Mode",
+    "RecipientEmail", "ResendReference"
+]
 
         for col in expected_columns:
             if col not in log_df.columns:
